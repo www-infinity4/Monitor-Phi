@@ -145,3 +145,20 @@ test('News graph dependency fails closed before external provider calls when sto
   assert.equal(providerCalls, 0);
   assert.equal(graphReads.length, 2);
 });
+
+test('temporary emergency graph pause prevents all graph reads and preserves health and discovery', async () => {
+  const worker = await loadWorker(), {db, graphReads, otherReads} = database();
+  const env = {MONITOR_DB:db, QUANT_GRAPH_PAUSED:'1'};
+  for (const path of ['/p/quants/export', '/p/quants/expand?seed=Original']) {
+    const response = await worker.fetch(request(path), env);
+    assert.equal(response.status, 503);
+    assert.equal((await response.json()).error, 'quant_graph_paused');
+    assert.equal(response.headers.get('cache-control'), 'no-store');
+    assert.equal(response.headers.get('retry-after'), '300');
+  }
+  assert.equal((await worker.fetch(request('/health'), env)).status, 200);
+  assert.equal((await worker.fetch(request('/programs'), env)).status, 200);
+  assert.equal((await worker.fetch(request('/p/quants/not-a-route'), env)).status, 404);
+  assert.equal(graphReads.length, 0);
+  assert.equal(otherReads.length, 0);
+});
