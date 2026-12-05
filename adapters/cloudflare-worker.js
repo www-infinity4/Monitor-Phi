@@ -83,6 +83,13 @@ export default {
     const route = request.method + " /" + parts.slice(2).join("/");
     const needsGraph = parts[0] === "p" &&
       ((parts[1] === "quants" && GRAPH_ROUTES.has(route)) || (parts[1] === "news" && route === "POST /feed"));
+    // Temporary incident control for #8. Remove the deployment flag after the
+    // indexed bounded store is migrated and verified; this is not graph repair.
+    if (needsGraph && env.QUANT_GRAPH_PAUSED === "1") {
+      return Response.json({error:"quant_graph_paused"}, {status:503, headers:{
+        ...cors, "cache-control":"no-store", "retry-after":"300"
+      }});
+    }
     if (needsGraph) {
       try { await loadGraph(env, monitor); }
       catch {
