@@ -1,6 +1,6 @@
 import { createMonitor, createQuantsProgram } from "../src/index.js";
 import { createSearxngNewsProvider } from "../src/providers/searxng-news.js";
-import { createQuantsPlugin, QuantGraph } from "../vendor/quants.js";
+import { createQuantsPlugin, createQuant, QuantGraph } from "../vendor/quants.js";
 import { createD1QuantStore, withQuantPersistence } from "../src/storage/d1-quants.js";
 import { createD1FlowStore } from "../src/storage/d1-flow.js";
 import { createWalletContractChecks } from "../src/checks/wallet-contracts.js";
@@ -74,6 +74,38 @@ const cors = {
   "access-control-allow-headers": "content-type"
 };
 
+function graphUnavailable() {
+  return Response.json({error:"quant_storage_temporarily_unavailable"}, {status:503, headers:{
+    ...cors, "cache-control":"no-store", "retry-after":String(Math.max(1, Math.ceil((graphRetryAt - Date.now()) / 1000)))
+  }});
+}
+
+// Public search recording only needs a deterministic Quant and its keyed
+// persistence guard. A cold isolate must not load history for this write.
+async function collectCold(request, env, monitor) {
+  if (Date.now() < graphRetryAt) return graphUnavailable();
+  let quant;
+  try { quant = await createQuant(await request.json().catch(() => ({}))); }
+  catch { return Response.json({error:"program_error",program:"quants"}, {status:500,headers:cors}); }
+  const store = createD1QuantStore(env.MONITOR_DB);
+  try { await store.saveQuant(quant); }
+  catch (error) {
+    if (error?.message === "sealed_quant_immutable") {
+      return Response.json({error:"program_error",program:"quants"}, {status:500,headers:cors});
+    }
+    graphFailed = true;
+    graphRetryAt = Date.now() + GRAPH_RETRY_MS;
+    return graphUnavailable();
+  }
+  // If an independent route loaded a snapshot while this write was in
+  // flight, update that isolate's graph after the durable write succeeds.
+  if (graphLoading) await graphLoading.catch(() => {});
+  monitor.programs.get("quants")?.plugin?.graph?.addQuant(quant);
+  graphFailed = false;
+  graphRetryAt = 0;
+  return Response.json({quant}, {status:201,headers:cors});
+}
+
 export default {
   async fetch(request, env = {}, executionCtx) {
     if (request.method === "OPTIONS") return new Response(null, { status: 204, headers: cors });
@@ -81,15 +113,14 @@ export default {
     // Match Monitor's existing path normalization, including trailing slashes.
     const parts = new URL(request.url).pathname.split("/").filter(Boolean);
     const route = request.method + " /" + parts.slice(2).join("/");
+    if (parts[0] === "p" && parts[1] === "quants" && route === "POST /collect" && env.MONITOR_DB && !graphLoaded) {
+      return collectCold(request, env, monitor);
+    }
     const needsGraph = parts[0] === "p" &&
       ((parts[1] === "quants" && GRAPH_ROUTES.has(route)) || (parts[1] === "news" && route === "POST /feed"));
     if (needsGraph) {
       try { await loadGraph(env, monitor); }
-      catch {
-        return Response.json({error:"quant_storage_temporarily_unavailable"}, {status:503, headers:{
-          ...cors, "cache-control":"no-store", "retry-after":String(Math.max(1, Math.ceil((graphRetryAt - Date.now()) / 1000)))
-        }});
-      }
+      catch { return graphUnavailable(); }
     }
     const response = await monitor.fetch(request, {
       env,

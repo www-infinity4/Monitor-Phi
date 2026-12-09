@@ -145,3 +145,82 @@ test('News graph dependency fails closed before external provider calls when sto
   assert.equal(providerCalls, 0);
   assert.equal(graphReads.length, 2);
 });
+
+const collect = body => new Request('https://monitor.test/p/quants/collect', {
+  method:'POST', headers:{'content-type':'application/json'}, body:JSON.stringify(body)
+});
+
+function indexedDatabase({sealed = false, fail = false, gate = null} = {}) {
+  const store = new Map(), calls = [];
+  return {store, calls, db:{prepare(sql) {
+    const record = {sql, args:[]}; calls.push(record);
+    const api = {
+      bind(...args) { record.args = args; return api; },
+      async first() {
+        if (fail) throw Error('D1_ERROR: free tier daily row read limit');
+        const data_json=sealed ? JSON.stringify({id:record.args[0],stage:'BLACK',seal:{digest:'retained'}}) : store.get(record.args[0]);
+        return data_json ? {data_json} : null;
+      },
+      async all() {
+        if (gate) await gate;
+        return {results:sql.includes('FROM quants') ? [...store.values()].map(data_json=>({data_json})) : []};
+      },
+      async run() {
+        assert.match(sql,/INSERT INTO quants/);
+        store.set(record.args[0],record.args[3]);
+        return {success:true};
+      }
+    };
+    return api;
+  }}};
+}
+
+test('cold public search collection performs a keyed check and durable write, not two full table scans', async () => {
+  const worker = await loadWorker(), { db, store, calls } = indexedDatabase();
+  const response = await worker.fetch(collect({topic:'Watson', tags:['search-transition']}),{MONITOR_DB:db});
+  assert.equal(response.status,201);
+  assert.equal(response.headers.get('access-control-allow-origin'),'*');
+  const {quant} = await response.json();
+  assert.equal(quant.topic,'Watson');
+  assert.deepEqual(JSON.parse(store.get(quant.id)),quant);
+  assert.equal(calls.length,2);
+  assert.equal(calls[0].sql,'SELECT data_json FROM quants WHERE id=?');
+  assert.equal(calls[0].args[0],quant.id);
+  assert.ok(!calls.some(x=>/ORDER BY/.test(x.sql)));
+  const health = await (await worker.fetch(request('/health'),{MONITOR_DB:db})).json();
+  assert.equal(health.programs.quants.state,'not_loaded');
+  const full = await (await worker.fetch(request('/p/quants/export'),{MONITOR_DB:db})).json();
+  assert.deepEqual(full.quants,[quant]);
+});
+
+test('cold collection preserves the sealed overwrite guard without touching graph history', async () => {
+  const worker = await loadWorker(), { db, calls, store } = indexedDatabase({sealed:true});
+  assert.equal((await worker.fetch(collect({topic:'sealed'}),{MONITOR_DB:db})).status,500);
+  assert.equal(calls.length,1);
+  assert.equal(store.size,0);
+});
+
+test('cold collection respects storage cooldown and never reports a failed write as collected', async () => {
+  const worker = await loadWorker(), { db, calls } = indexedDatabase({fail:true});
+  for (let i=0;i<2;i++) {
+    const response=await worker.fetch(collect({topic:'retry'}),{MONITOR_DB:db});
+    assert.equal(response.status,503);
+    assert.equal(response.headers.get('cache-control'),'no-store');
+  }
+  assert.equal(calls.length,1);
+});
+
+test('cold collection is reflected in a graph that hydrates concurrently', async () => {
+  let release;
+  const gate=new Promise(resolve=>{release=resolve;});
+  const worker=await loadWorker(), { db, store }=indexedDatabase({gate});
+  const read=worker.fetch(request('/p/quants/export'),{MONITOR_DB:db});
+  const write=worker.fetch(collect({topic:'concurrent'}),{MONITOR_DB:db});
+  for (let i=0;i<50 && !store.size;i++) await setImmediate();
+  release();
+  assert.equal((await write).status,201);
+  await read;
+  const data=await (await worker.fetch(request('/p/quants/export'),{MONITOR_DB:db})).json();
+  assert.equal(data.quants.length,1);
+  assert.equal(data.quants[0].topic,'concurrent');
+});
