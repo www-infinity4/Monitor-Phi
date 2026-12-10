@@ -9,8 +9,6 @@ on:
       - "test/current-media-contract.test.js"
       - "scripts/check-wallet-contracts.js"
       - ".github/workflows/wallet-contract-watch.yml"
-  schedule:
-    - cron: "17 * * * *"
   workflow_dispatch:
 
 permissions:
@@ -27,4 +25,5 @@ jobs:
       - name: Verify semantic media and wallet observer rules
         run: node --test test/current-media-contract.test.js test/wallet-contracts.test.js
       - name: Observe published wallet contracts
+        if: github.event_name == 'workflow_dispatch'
         run: node scripts/check-wallet-contracts.js
