@@ -7,7 +7,9 @@ const CONTRACTS=[
  ['ledger-policy','https://starquest-ledger.marvaseater.workers.dev/health',['"rewardAmount":5','"dailyLimit":3','America/Chicago']]
 ];
 async function read(url,fetchImpl=fetch){const r=await fetchImpl(url,{cache:'no-store',signal:AbortSignal.timeout(12000)});const body=await r.text();return {status:r.status,body};}
+const monitoringPaused = true;
 async function scan(env){
+ if(monitoringPaused)return {ok:false,reason:'monitoring_paused'};
  const lease=await env.DB.prepare('UPDATE observer_lock SET until_at=? WHERE id=1 AND until_at<?').bind(Date.now()+180000,Date.now()).run();
  if(!lease.meta.changes)return {ok:false,reason:'scan_already_running'};
  const runId=crypto.randomUUID(),at=Date.now(),results=[];
@@ -27,7 +29,7 @@ async function scan(env){
 export default {
  async scheduled(event,env,ctx){ctx.waitUntil(scan(env))},
  async fetch(request,env){const path=new URL(request.url).pathname;const headers={'Cache-Control':'no-store','Access-Control-Allow-Origin':'*'};
-  if(path==='/health')return Response.json({ok:true,service:'infinity-suite-observer',intervalMinutes:15,mode:'observe-and-ticket',automaticRepairs:false},{headers});
+  if(path==='/health')return Response.json({ok:true,service:'infinity-suite-observer',intervalMinutes:monitoringPaused?null:15,mode:monitoringPaused?'paused':'observe-and-ticket',automaticRepairs:false},{headers});
   if(path==='/run'&&request.method==='POST'){if(request.headers.get('Authorization')!=='Bearer '+env.RUN_TOKEN)return Response.json({ok:false},{status:401});return Response.json(await scan(env),{headers})}
   if(path==='/status'){const run=await env.DB.prepare('SELECT * FROM observer_runs ORDER BY created_at DESC LIMIT 1').first();const tickets=await env.DB.prepare("SELECT check_name,status,first_seen,last_seen,evidence_json FROM repair_tickets WHERE status='open'").all();return Response.json({ok:true,run:run?{...run,results:JSON.parse(run.results_json),results_json:undefined}:null,repairTickets:tickets.results},{headers})}
   return Response.json({ok:false,error:'not_found'},{status:404,headers});

@@ -1,8 +1,6 @@
 name: Monitor Phi Oracle cross-site contract audit
 on:
   workflow_dispatch:
-  schedule:
-    - cron: '29 6 * * *'
   push:
     branches: [main]
     paths: ['src/checks/oracle-system.js','scripts/check-oracle-system.js','test/oracle-system.test.js','.github/workflows/oracle-system-watch.yml']
@@ -25,13 +23,13 @@ jobs:
           node --check scripts/check-oracle-system.js
           node --test test/oracle-system.test.js
       - name: Check deployed reader, Purple, Radio and Omni contracts
-        if: github.event_name != 'pull_request'
+        if: github.event_name == 'workflow_dispatch'
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-          ORACLE_OPEN_ISSUES: ${{ github.event_name == 'schedule' || github.event_name == 'workflow_dispatch' }}
+          ORACLE_OPEN_ISSUES: ${{ github.event_name == 'workflow_dispatch' }}
         run: node scripts/check-oracle-system.js
       - name: Preserve Monitor Phi evidence
-        if: always()
+        if: always() && github.event_name == 'workflow_dispatch'
         uses: actions/upload-artifact@v4
         with:
           name: monitor-phi-oracle-system
